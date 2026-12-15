@@ -11,6 +11,7 @@ _SPECIAL_ANGLE_STEP_RAD = np.pi / 2.0
 _SPECIAL_ANGLE_SNAP_TOLERANCE_RAD = 1e-10
 _SPECIAL_ANGLE_TIE_TOLERANCE_RAD = 1e-9
 _FK_VERIFICATION_RANDOM_SAMPLES = 2048
+_FK_BATCH_SIZE = 512
 
 
 def _vector(element, attribute: str, default: str) -> np.ndarray:
@@ -63,114 +64,127 @@ def _transform(xyz, rpy) -> np.ndarray:
     return value
 
 
-def _fk(local_transforms, axes, joint_indices, joint_positions) -> np.ndarray:
-    pose = np.eye(4)
-    for local, axis, joint_index in zip(
-        local_transforms, axes, joint_indices, strict=True
-    ):
-        pose = pose @ local
-        if joint_index is not None:
-            motion = np.eye(4)
-            motion[:3, :3] = Rotation.from_rotvec(
-                axis * joint_positions[joint_index]
-            ).as_matrix()
-            pose = pose @ motion
-    return pose
+def _fk_batches(*populations):
+    for samples in populations:
+        for start in range(0, len(samples), _FK_BATCH_SIZE):
+            yield samples[start : start + _FK_BATCH_SIZE]
 
 
-def _fk_prefixes(local_transforms, axes, joint_indices, joint_positions):
-    """Return Base_T_Link after every local origin and joint motion."""
-    pose = np.eye(4)
-    output = []
-    for local, axis, joint_index in zip(
-        local_transforms, axes, joint_indices, strict=True
-    ):
-        pose = pose @ local
-        if joint_index is not None:
-            motion = np.eye(4)
-            motion[:3, :3] = Rotation.from_rotvec(
-                axis * joint_positions[joint_index]
+def _joint_motions(axes, joint_indices, positions):
+    """Yield one batch of local joint motions at a time, in chain order."""
+    for axis, index in zip(axes, joint_indices, strict=True):
+        if index is None:
+            yield None
+        else:
+            motion = np.repeat(np.eye(4)[None], len(positions), axis=0)
+            motion[:, :3, :3] = Rotation.from_rotvec(
+                positions[:, index, None] * axis
             ).as_matrix()
-            pose = pose @ motion
-        output.append(pose.copy())
-    return output
+            yield motion
+
+
+def _advance(pose, local, motion):
+    pose = pose @ local
+    return pose if motion is None else pose @ motion
+
+
+def _pose_residual(delta):
+    """Return [translation, rotation vector] for one or more reference_T_actual poses."""
+    return np.concatenate(
+        [delta[..., :3, 3], Rotation.from_matrix(delta[..., :3, :3]).as_rotvec()],
+        axis=-1,
+    )
+
+
+def _prefix_maxima(actual, reference):
+    errors = _pose_residual(np.linalg.inv(reference) @ actual).reshape(-1, 2, 3)
+    # One dot product per 3-vector matches the old scalar norm at the gate.
+    # As with max(0.0, ...), NaNs do not displace a previous maximum.
+    squared = errors[..., None, :] @ errors[..., :, None]
+    return np.sqrt(np.fmax.reduce(squared[..., 0, 0], axis=0, initial=0.0))
 
 
 def _compare_chains(
-    reference_transforms,
+    solver_transforms,
+    nominal_transforms,
     candidate_transforms,
     axes,
     joint_indices,
     joint_positions,
 ):
-    """Compare local transforms and every FK prefix over deterministic samples."""
-    local_errors = np.asarray(
-        [
-            _pose_residual(candidate, reference)
-            for reference, candidate in zip(
-                reference_transforms, candidate_transforms, strict=True
-            )
-        ]
-    )
-    joints = (
-        None if joint_positions is None else np.asarray(joint_positions, dtype=float)
-    )
-    if joints is None:
-        samples = np.zeros((1, sum(index is not None for index in joint_indices)))
+    """Check both references against the same candidate and sample population."""
+    if joint_positions is None:
+        joints = np.zeros((1, sum(index is not None for index in joint_indices)))
+        populations = (joints,)
         random_count = 0
     else:
+        joints = np.asarray(joint_positions, dtype=float)
         if joints.ndim != 2 or len(joints) == 0:
             raise ValueError("joint_positions must have shape [N, DOF]")
-        rng = np.random.default_rng(0)
-        random = rng.uniform(
+        random = np.random.default_rng(0).uniform(
             joints.min(axis=0),
             joints.max(axis=0),
             size=(_FK_VERIFICATION_RANDOM_SAMPLES, joints.shape[1]),
         )
-        samples = np.concatenate([joints, random])
+        populations = (joints, random)
         random_count = len(random)
 
-    position_max = 0.0
-    orientation_max = 0.0
-    end_position_max = 0.0
-    end_orientation_max = 0.0
-    for q in samples:
-        reference_prefixes = _fk_prefixes(reference_transforms, axes, joint_indices, q)
-        candidate_prefixes = _fk_prefixes(candidate_transforms, axes, joint_indices, q)
-        for reference, candidate in zip(
-            reference_prefixes, candidate_prefixes, strict=True
-        ):
-            error = _pose_residual(candidate, reference)
-            position_max = max(position_max, float(np.linalg.norm(error[:3])))
-            orientation_max = max(orientation_max, float(np.linalg.norm(error[3:])))
-        end_error = _pose_residual(candidate_prefixes[-1], reference_prefixes[-1])
-        end_position_max = max(end_position_max, float(np.linalg.norm(end_error[:3])))
-        end_orientation_max = max(
-            end_orientation_max, float(np.linalg.norm(end_error[3:]))
+    solver_maxima = np.zeros((len(solver_transforms), 2))
+    nominal_maxima = np.zeros_like(solver_maxima)
+    for positions in _fk_batches(*populations):
+        solver = nominal = candidate = np.broadcast_to(
+            np.eye(4), (len(positions), 4, 4)
         )
-    return {
-        "local_position_max_m": float(
-            np.linalg.norm(local_errors[:, :3], axis=1).max()
-        ),
-        "local_orientation_max_rad": float(
-            np.linalg.norm(local_errors[:, 3:], axis=1).max()
-        ),
-        "fk_all_links_position_max_m": position_max,
-        "fk_all_links_orientation_max_rad": orientation_max,
-        "fk_end_effector_position_max_m": end_position_max,
-        "fk_end_effector_orientation_max_rad": end_orientation_max,
-        "dataset_samples": 0 if joints is None else int(len(joints)),
-        "random_samples": random_count,
-        "total_samples": int(len(samples)),
-        "random_seed": 0 if random_count else None,
-        "random_domain": ("per-joint observed dataset range" if random_count else None),
-    }
+        links = zip(
+            solver_transforms,
+            nominal_transforms,
+            candidate_transforms,
+            _joint_motions(axes, joint_indices, positions),
+            strict=True,
+        )
+        for index, (raw, source, selected, motion) in enumerate(links):
+            solver = _advance(solver, raw, motion)
+            nominal = _advance(nominal, source, motion)
+            candidate = _advance(candidate, selected, motion)
+            for reference, maxima in (
+                (solver, solver_maxima),
+                (nominal, nominal_maxima),
+            ):
+                maxima[index] = np.maximum(
+                    maxima[index], _prefix_maxima(candidate, reference)
+                )
 
+    def report(reference_transforms, maxima):
+        local_errors = np.asarray(
+            [
+                _pose_residual(np.linalg.inv(reference) @ candidate)
+                for reference, candidate in zip(
+                    reference_transforms, candidate_transforms, strict=True
+                )
+            ]
+        )
+        return {
+            "local_position_max_m": float(
+                np.linalg.norm(local_errors[:, :3], axis=1).max()
+            ),
+            "local_orientation_max_rad": float(
+                np.linalg.norm(local_errors[:, 3:], axis=1).max()
+            ),
+            "fk_all_links_position_max_m": float(maxima[:, 0].max()),
+            "fk_all_links_orientation_max_rad": float(maxima[:, 1].max()),
+            "fk_end_effector_position_max_m": float(maxima[-1, 0]),
+            "fk_end_effector_orientation_max_rad": float(maxima[-1, 1]),
+            "dataset_samples": 0 if joint_positions is None else int(len(joints)),
+            "random_samples": random_count,
+            "total_samples": int(len(joints) + random_count),
+            "random_seed": 0 if random_count else None,
+            "random_domain": (
+                "per-joint observed dataset range" if random_count else None
+            ),
+        }
 
-def _pose_residual(actual, expected) -> np.ndarray:
-    delta = np.linalg.inv(expected) @ actual
-    return np.concatenate(
-        [delta[:3, 3], Rotation.from_matrix(delta[:3, :3]).as_rotvec()]
+    return report(solver_transforms, solver_maxima), report(
+        nominal_transforms, nominal_maxima
     )
 
 
@@ -187,6 +201,57 @@ def _transform_delta(reference, candidate):
     }
 
 
+def _allocation_parameters(raw_transforms, nominal_transforms):
+    """Express local origin corrections in the nominal joint frames."""
+    blocks = []
+    for raw, nominal in zip(raw_transforms, nominal_transforms, strict=True):
+        translation = nominal[:3, :3].T @ (raw[:3, 3] - nominal[:3, 3])
+        rotation = Rotation.from_matrix(nominal[:3, :3].T @ raw[:3, :3]).as_rotvec()
+        blocks.append(np.concatenate([translation, rotation]))
+    initial = np.concatenate(blocks)
+    scales = np.tile([0.001, 0.001, 0.001, 0.001745, 0.001745, 0.001745], len(blocks))
+    origins = np.asarray(nominal_transforms)
+    rotations = origins[:, :3, :3]
+
+    def transforms(parameters):
+        offsets = parameters.reshape(-1, 6)
+        output = origins.copy()
+        output[:, :3, :3] = rotations @ Rotation.from_rotvec(offsets[:, 3:]).as_matrix()
+        output[:, :3, 3] += (rotations @ offsets[:, :3, None])[:, :, 0]
+        return output
+
+    return initial, scales, transforms
+
+
+def _allocation_residuals(raw_transforms, axes, joint_indices, positions):
+    """Prepare fixed motions and target inverses for one batch of Base_T_EE poses."""
+    motions = tuple(_joint_motions(axes, joint_indices, positions))
+    identity = np.broadcast_to(np.eye(4), (len(positions), 4, 4))
+
+    def forward(transforms):
+        pose = identity
+        for local, motion in zip(transforms, motions, strict=True):
+            pose = _advance(pose, local, motion)
+        return pose
+
+    target_inverse = np.linalg.inv(forward(raw_transforms))
+
+    def residuals(candidate):
+        return _pose_residual(target_inverse @ forward(candidate))
+
+    return residuals
+
+
+def _allocation_maxima(raw_transforms, candidate, axes, joint_indices, samples):
+    """Verify every sample without retaining full-dataset FK or motion arrays."""
+    maxima = np.zeros(2)
+    for batch in _fk_batches(samples):
+        residuals = _allocation_residuals(raw_transforms, axes, joint_indices, batch)
+        errors = residuals(candidate).reshape(-1, 2, 3)
+        maxima = np.maximum(maxima, np.linalg.norm(errors, axis=2).max(axis=0))
+    return float(maxima[0]), float(maxima[1])
+
+
 def _allocate_near_nominal(
     raw_transforms,
     nominal_transforms,
@@ -201,57 +266,29 @@ def _allocate_near_nominal(
     joints = np.asarray(joint_positions, dtype=float)
     if joints.ndim != 2 or len(joints) == 0:
         raise ValueError("joint_positions must have shape [N, DOF]")
-    sample_positions = [*joints]
+    sample_positions = joints
     if len(joints) > 1:
-        rng = np.random.default_rng(0)
-        sample_positions.extend(
-            rng.uniform(
-                joints.min(axis=0), joints.max(axis=0), size=(24, joints.shape[1])
-            )
+        random = np.random.default_rng(0).uniform(
+            joints.min(axis=0), joints.max(axis=0), size=(24, joints.shape[1])
         )
-    sample_positions = np.asarray(sample_positions)
-    targets = [_fk(raw_transforms, axes, joint_indices, q) for q in sample_positions]
+        sample_positions = np.concatenate([joints, random])
 
-    initial_blocks = []
-    for raw, nominal in zip(raw_transforms, nominal_transforms, strict=True):
-        translation = nominal[:3, :3].T @ (raw[:3, 3] - nominal[:3, 3])
-        rotation = Rotation.from_matrix(nominal[:3, :3].T @ raw[:3, :3]).as_rotvec()
-        initial_blocks.append(np.concatenate([translation, rotation]))
-    initial = np.concatenate(initial_blocks)
-
-    def transforms(parameters):
-        output = []
-        for index, nominal in enumerate(nominal_transforms):
-            block = parameters[6 * index : 6 * index + 6]
-            value = np.eye(4)
-            value[:3, :3] = (
-                nominal[:3, :3] @ Rotation.from_rotvec(block[3:]).as_matrix()
-            )
-            value[:3, 3] = nominal[:3, 3] + nominal[:3, :3] @ block[:3]
-            output.append(value)
-        return output
-
+    initial, scales, transforms = _allocation_parameters(
+        raw_transforms, nominal_transforms
+    )
     optimization_count = min(len(sample_positions), 32)
     optimization_indices = np.linspace(
         0, len(sample_positions) - 1, optimization_count, dtype=int
     )
 
+    fk_residuals = _allocation_residuals(
+        raw_transforms, axes, joint_indices, sample_positions[optimization_indices]
+    )
+
     def residual(parameters):
-        candidate = transforms(parameters)
-        fk_residuals = []
-        for index in optimization_indices:
-            error = _pose_residual(
-                _fk(candidate, axes, joint_indices, sample_positions[index]),
-                targets[index],
-            )
-            fk_residuals.extend(error[:3] / 1e-8)
-            fk_residuals.extend(error[3:] / 1e-8)
+        errors = fk_residuals(transforms(parameters)).ravel() / 1e-8
         # In exact gauge-null directions this selects the closest nominal URDF.
-        prior = parameters / np.tile(
-            np.array([0.001, 0.001, 0.001, 0.001745, 0.001745, 0.001745]),
-            len(nominal_transforms),
-        )
-        return np.concatenate([fk_residuals, prior])
+        return np.concatenate([errors, parameters / scales])
 
     if anchor_index is not None:
         if not 0 <= anchor_index < len(nominal_transforms):
@@ -284,19 +321,14 @@ def _allocate_near_nominal(
     if free_mask is not None:
         optimized[free_mask] = result.x
     candidate = transforms(optimized)
-    errors = np.asarray(
-        [
-            _pose_residual(_fk(candidate, axes, joint_indices, q), target)
-            for q, target in zip(sample_positions, targets, strict=True)
-        ]
+    position_max, orientation_max = _allocation_maxima(
+        raw_transforms, candidate, axes, joint_indices, sample_positions
     )
-    position_errors = np.linalg.norm(errors[:, :3], axis=1)
-    orientation_errors = np.linalg.norm(errors[:, 3:], axis=1)
     initial_norm = float(np.linalg.norm(initial))
     final_norm = float(np.linalg.norm(optimized))
     equivalent = bool(
-        position_errors.max() <= position_tolerance_m
-        and orientation_errors.max() <= orientation_tolerance_rad
+        position_max <= position_tolerance_m
+        and orientation_max <= orientation_tolerance_rad
     )
     improved = bool(final_norm < initial_norm - 1e-12)
     accepted = equivalent and improved and bool(result.success)
@@ -307,8 +339,8 @@ def _allocate_near_nominal(
         "fallback_to_raw_solver": not accepted,
         "nominal_distance_initial": initial_norm,
         "nominal_distance_final": final_norm,
-        "fk_position_max_m": float(position_errors.max()),
-        "fk_orientation_max_rad": float(orientation_errors.max()),
+        "fk_position_max_m": position_max,
+        "fk_orientation_max_rad": orientation_max,
         "fk_position_tolerance_m": position_tolerance_m,
         "fk_orientation_tolerance_rad": orientation_tolerance_rad,
         "verification_samples": int(len(sample_positions)),
@@ -339,46 +371,17 @@ def _allocate_svd_nominal_gauge(
     samples = np.concatenate([joints, extra])
     indices = np.linspace(0, len(samples) - 1, min(len(samples), 32), dtype=int)
     optimization_samples = samples[indices]
-    targets = [_fk(raw_transforms, axes, joint_indices, q) for q in samples]
 
-    scales = np.tile(
-        np.array([0.001, 0.001, 0.001, 0.001745, 0.001745, 0.001745]),
-        len(nominal_transforms),
+    initial, scales, transforms = _allocation_parameters(
+        raw_transforms, nominal_transforms
     )
-    blocks = []
-    for raw, nominal in zip(raw_transforms, nominal_transforms, strict=True):
-        translation = nominal[:3, :3].T @ (raw[:3, 3] - nominal[:3, 3])
-        rotation = Rotation.from_matrix(nominal[:3, :3].T @ raw[:3, :3]).as_rotvec()
-        blocks.append(np.concatenate([translation, rotation]))
-    raw_scaled = np.concatenate(blocks) / scales
-
-    def transforms(scaled_parameters):
-        physical = scaled_parameters * scales
-        output = []
-        for index, nominal in enumerate(nominal_transforms):
-            block = physical[6 * index : 6 * index + 6]
-            value = np.eye(4)
-            value[:3, :3] = (
-                nominal[:3, :3] @ Rotation.from_rotvec(block[3:]).as_matrix()
-            )
-            value[:3, 3] = nominal[:3, 3] + nominal[:3, :3] @ block[:3]
-            output.append(value)
-        return output
-
-    optimization_targets = [
-        _fk(raw_transforms, axes, joint_indices, q) for q in optimization_samples
-    ]
+    raw_scaled = initial / scales
+    fk_residuals = _allocation_residuals(
+        raw_transforms, axes, joint_indices, optimization_samples
+    )
 
     def residual(scaled_parameters):
-        candidate = transforms(scaled_parameters)
-        return np.concatenate(
-            [
-                _pose_residual(_fk(candidate, axes, joint_indices, q), target)
-                for q, target in zip(
-                    optimization_samples, optimization_targets, strict=True
-                )
-            ]
-        )
+        return fk_residuals(transforms(scaled_parameters * scales)).ravel()
 
     step = 1e-5
     regressor = np.empty((len(optimization_samples) * 6, raw_scaled.size))
@@ -409,15 +412,10 @@ def _allocate_svd_nominal_gauge(
     for exponent in range(11):
         fraction = 0.5**exponent
         projected = raw_scaled - fraction * gauge_component
-        candidate = transforms(projected)
-        errors = np.asarray(
-            [
-                _pose_residual(_fk(candidate, axes, joint_indices, q), target)
-                for q, target in zip(samples, targets, strict=True)
-            ]
+        candidate = transforms(projected * scales)
+        position_max, orientation_max = _allocation_maxima(
+            raw_transforms, candidate, axes, joint_indices, samples
         )
-        position_max = float(np.linalg.norm(errors[:, :3], axis=1).max())
-        orientation_max = float(np.linalg.norm(errors[:, 3:], axis=1).max())
         final_norm = float(np.linalg.norm(projected))
         if (
             position_max <= position_tolerance_m
@@ -606,14 +604,8 @@ def postprocess_urdf_definitions(
         processed.append(item)
 
     processed_transforms = [_transform(item["xyz"], item["rpy"]) for item in processed]
-    raw_equivalence = _compare_chains(
+    raw_equivalence, nominal_comparison = _compare_chains(
         solver_transforms,
-        processed_transforms,
-        chain_axes,
-        joint_indices,
-        joint_positions,
-    )
-    nominal_comparison = _compare_chains(
         nominal_transforms,
         processed_transforms,
         chain_axes,
@@ -640,43 +632,17 @@ def postprocess_urdf_definitions(
             <= representation_orientation_tolerance_rad
         )
     rpy_fallback = False
-    if (
-        not enable_nominal_allocation
-        and not enable_svd_gauge_allocation
-        and not raw_equivalent
-    ):
+    if not raw_equivalent and not enable_nominal_allocation:
         processed = [dict(definition) for definition in definitions]
         processed_transforms = solver_transforms
-        raw_equivalence = _compare_chains(
+        if enable_svd_gauge_allocation:
+            allocation["accepted"] = False
+            allocation["fallback_to_raw_solver"] = True
+            allocation["reason"] = "2048-sample end-effector FK verification failed"
+        else:
+            rpy_fallback = True
+        raw_equivalence, nominal_comparison = _compare_chains(
             solver_transforms,
-            processed_transforms,
-            chain_axes,
-            joint_indices,
-            joint_positions,
-        )
-        nominal_comparison = _compare_chains(
-            nominal_transforms,
-            processed_transforms,
-            chain_axes,
-            joint_indices,
-            joint_positions,
-        )
-        raw_equivalent = True
-        rpy_fallback = True
-    elif enable_svd_gauge_allocation and not raw_equivalent:
-        processed = [dict(definition) for definition in definitions]
-        processed_transforms = solver_transforms
-        allocation["accepted"] = False
-        allocation["fallback_to_raw_solver"] = True
-        allocation["reason"] = "2048-sample end-effector FK verification failed"
-        raw_equivalence = _compare_chains(
-            solver_transforms,
-            processed_transforms,
-            chain_axes,
-            joint_indices,
-            joint_positions,
-        )
-        nominal_comparison = _compare_chains(
             nominal_transforms,
             processed_transforms,
             chain_axes,
