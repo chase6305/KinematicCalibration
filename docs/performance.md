@@ -224,6 +224,58 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python \
 给定的全部姿态均需访问时，`save_pose_plan(input_joints=...)` 直接计算一次回归诊断，
 避免再执行逐轮贪心筛选；显式选择子集继续使用原D-optimal语义。
 
+## URDF 导出前的几何后处理
+
+`postprocess_urdf_definitions` 逐个连杆比较处理后的几何与原始求解结果、名义模型。
+三条链共用关节运动和采样点，每批最多 512 个姿态。最后一个连杆的误差直接用于
+末端统计。每个关节仍先乘局部原点再乘关节运动，固定关节不消耗关节角。比较保留
+一般矩阵逆和逐个三维向量的点积顺序，沿用原有容差和回退规则。
+
+提供关节数据时，检查范围包括全部输入和观测范围内的 2,048 个确定性随机姿态。
+没有提供数据时只检查零位。两种可选分配仍取至多 32 个优化姿态，在迭代期间复用
+对应的关节运动和目标逆矩阵，每次按当前候选重算 FK。分配后的验证仍覆盖全部
+分配样本。临时 FK 按批处理，输入和分配采样数组仍随样本数增长。
+
+2026-12-15，以 `ea5c272` 为基线，示例 UR10 的各关节原点加入标准差为 0.001 m
+和 0.002 rad 的独立坐标扰动，关节角均匀采样于 `[-2, 2]` rad，seed 42。每个版本
+先预热一次，再交替顺序各测三次，表中为进程 CPU 时间中位数。计时包含 URDF 解析、
+可选分配、等价性验证和报告构造，排除输入生成、结果核对、POE 拟合和文件导出。
+
+| 模式 | 输入姿态 | 原耗时 (ms) | 优化后 (ms) | 加速 |
+| --- | ---: | ---: | ---: | ---: |
+| 默认 | 100 | 1034.2 | 22.43 | 46.1× |
+| 默认 | 1000 | 1460.1 | 30.59 | 47.7× |
+| 默认 | 5000 | 3331.4 | 67.06 | 49.7× |
+| SVD | 100 | 1199.9 | 28.37 | 42.3× |
+| SVD | 1000 | 1721.8 | 38.66 | 44.5× |
+| 名义分配 | 100 | 6511.9 | 239.13 | 27.2× |
+| 名义分配，固定 Joint1 | 100 | 1835.2 | 56.18 | 32.7× |
+
+七组完整返回值的 JSON SHA-256 前后一致。两组 SVD 接受了投影，两组名义分配
+均回退到原始解。加速比反映这组输入的计算成本，不代表实机标定精度或整体标定耗时。
+
+另用 Robotics Toolbox 1.3.1 在进程内依次调用 `solve` 和 `export-urdf`，包含文件读写。
+示例 UR10 真值由 `NumpyBackend.perturbed` 生成（seed 47，0.001 m / 0.002 rad），
+从真值 FK 生成无噪声观测。训练和 80 个独立留出姿态分别用 seed 41、43，
+范围同上。默认模式先测基线再测新版，各预热一次，三次 CPU 中位数为
+100 姿态 **1.063 → 0.052 s**、1000 姿态 **1.526 → 0.105 s**。两组及另测的
+100 姿态 SVD 组导出 URDF 逐字节相同，留出误差一致。源码指纹、时间戳和关联的
+工件哈希不参与数值比较。
+
+测量环境为 Linux x86_64、Ryzen 9 9950X、Python 3.10.0、NumPy 1.26.4、SciPy 1.15.3。
+在安装相应版本的环境中用同一脚本复测，另一个检出版本也可以用其 `src` 设置
+`PYTHONPATH`。比较时保持依赖相同，先核对 `result_sha256` 和 `selected`。
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+.venv/bin/python benchmarks/profile_geometry.py --samples 100 1000 5000 \
+  --modes default --output /tmp/geometry-default.json
+.venv/bin/python benchmarks/profile_geometry.py --samples 100 1000 \
+  --modes svd --output /tmp/geometry-svd.json
+.venv/bin/python benchmarks/profile_geometry.py --samples 100 \
+  --modes nominal anchored --output /tmp/geometry-nominal.json
+```
+
 ## 手眼闭环误差
 
 OpenCV手眼诊断保留一般矩阵逆、逐行位置范数和全部输入/退化检查，把矩阵乘法、逆、
